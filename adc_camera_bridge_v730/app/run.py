@@ -12,7 +12,7 @@ import signal
 import adc_login
 import aiohttp
 import ha_ws
-from manager import Camera, serve
+from manager import Camera, serve, SPARE, stream_env
 
 import json
 import os
@@ -249,6 +249,8 @@ async def run_services(cameras):
         if cam.always_on:
             log(f"Keeping {cam.name} connected all the time.")
             await cam.start_always_on()
+    if cameras:
+        SPARE.refill(APP_DIR, stream_env(cameras[0].debug), 5)
     login_check = asyncio.create_task(adc_login.keep_fresh([c.entity for c in cameras]))
     viewer_watch = asyncio.create_task(watch_viewers(cameras))
     if adc_login.CHECK_EVERY > 0:
@@ -261,6 +263,7 @@ async def run_services(cameras):
     go2rtc_exit = asyncio.create_task(go2rtc.wait())
     await asyncio.wait([go2rtc_exit, asyncio.create_task(stop.wait())], return_when=asyncio.FIRST_COMPLETED)
 
+    SPARE.close()
     login_check.cancel()
     viewer_watch.cancel()
     code = 0

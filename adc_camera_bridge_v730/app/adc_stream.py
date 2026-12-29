@@ -311,6 +311,7 @@ class Session:
         self.broken = 0
         self.packets = 0            # video packets received
         self.first_packet = 0.0
+        self.headerless = 0         # first keyframes skipped because their description was lost
         self.damaged = 0            # keyframes shown with a few packets missing
         self.dropped0 = adc_net.dropped()
         self.gaps = 0               # lost packets we had to skip past
@@ -367,11 +368,16 @@ def _on_access_unit(self, encoded_frame):
             s.resolution = res or s.resolution
             s.sps, s.pps = sps, pps or s.pps
     if 5 in types:
+        if not (s.sps and s.pps):
+            # The packet that describes the video was lost. Players refuse a
+            # stream without it, so ask for another keyframe instead.
+            s.headerless += 1
+            return []
         s.keyframes += 1
         if not s.started:
             s.started = True
             s.first_keyframe_at = s.last_frame
-        if 7 not in types and s.sps and s.pps:
+        if types[0] != 7:  # players want the description first
             data = START + s.sps + START + s.pps + data
     if not s.started:
         return []
@@ -706,7 +712,9 @@ async def janus_signalling(ws, cfg, pc, s, number, end):
 async def run_session(http, ha, entity, number):
     """Stream until the session ends. Returns the Session for reporting."""
     global CURRENT, WANT_KEYFRAME
+    before = CURRENT
     s = CURRENT = Session(number)
+    s.sps, s.pps = before.sps, before.pps  # same camera, so the same video format
     want_keyframe = WANT_KEYFRAME = asyncio.Event()
     cfg = await ha.webrtc_config(http, entity)
     pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers(cfg)))
@@ -738,7 +746,9 @@ async def run_session(http, ha, entity, number):
     async def pli_until_keyframe():
         n = 0
         while not s.started and not ended.is_set():
-            await asyncio.sleep(PLI_STEPS[min(n, len(PLI_STEPS) - 1)])
+            until, skipped = time.monotonic() + PLI_STEPS[min(n, len(PLI_STEPS) - 1)], s.headerless
+            while time.monotonic() < until and s.headerless == skipped and not s.started:
+                await asyncio.sleep(0.05)
             n += 1
             if not s.started:
                 await send_pli()
@@ -1064,9 +1074,13 @@ async def main(entity):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or not sys.argv[1].startswith("camera."):
+    entity_id = sys.argv[1] if len(sys.argv) == 2 else ""
+    if entity_id == "--wait":  # started ahead of time: loaded and ready, told later which camera
+        entity_id = sys.stdin.readline().strip()
+        if not entity_id:
+            sys.exit(0)
+    if not entity_id.startswith("camera."):
         sys.exit("usage: adc_stream.py camera.<entity>")
-    entity_id = sys.argv[1]
     logging.basicConfig(
         stream=sys.stderr,
         level=logging.DEBUG if os.environ.get("ADC_DEBUG") else logging.INFO,

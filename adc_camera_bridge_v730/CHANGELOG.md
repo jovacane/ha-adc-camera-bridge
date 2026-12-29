@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6.4 (unofficial V730 fix)
+
+- Live view no longer fails when the first packets of a session are lost. The
+  app waits for a picture that players can open, and asks for one at once.
+- Cameras start faster: one camera process is kept loaded and ready.
+- Players are told right away that video is coming, so they don't give up while
+  a camera is waking.
+
 ## 0.4.6.3 (unofficial V730 fix)
 
 - Video packets are now collected by a separate small process, up to 128 at a
