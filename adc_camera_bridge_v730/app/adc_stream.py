@@ -31,6 +31,7 @@ import sys
 import time
 
 import adc_login
+import adc_net
 import aiohttp
 import ha_ws
 from aiortc import (
@@ -53,7 +54,11 @@ JANUS_CONNECT_TIMEOUT = 30  # seconds from tokens to first keyframe through the 
 JANUS_OFFER_TIMEOUT = 10    # a relay session that hasn't offered by now rarely does; start a fresh one
 JANUS_SILENT_TIMEOUT = 12   # connected relay session with not one video packet by now: start a fresh one
 JANUS_SILENT_TRIES = 8      # this many quick fresh sessions in a row before backing off as usual
-GAP_WAIT = 0.5              # seconds to wait for a lost packet to be re-sent before skipping past it
+KEYFRAME_WAIT = 90          # packets are flowing: wait this long for a picture before reconnecting
+PLI_STEPS = (1.0, 2.0, 3.0, 5.0, 8.0)  # seconds between keyframe requests until the first picture
+PLI_SPACING = 4.0           # least time between keyframe requests once pictures are flowing
+DAMAGED_OK_AFTER = 6.0      # no whole keyframe by now: show one with a few packets missing
+GAP_WAIT = 0.6              # seconds to wait for a lost packet to be re-sent before skipping past it
 STALL_TIMEOUT = 10        # seconds without video before we reconnect
 TOKEN_SETTLE = 0.3        # seconds after camera.turn_on before reading tokens (old integrations)
 WEBRTC_COMMAND = "alarmdotcom/webrtc_config"  # Alarm.com integration 2026.10.28+
@@ -102,6 +107,8 @@ class BigVideoJitterBuffer(aiortc_jitterbuffer.JitterBuffer):
         if not self._is_video:
             return pli, frame
         CURRENT.packets += 1
+        if not CURRENT.first_packet:
+            CURRENT.first_packet = time.monotonic()
         seq = packet.sequence_number
         if self._newest is None or 0 < ((seq - self._newest) & 0xFFFF) < 0x8000:
             self._newest = seq
@@ -131,16 +138,50 @@ class BigVideoJitterBuffer(aiortc_jitterbuffer.JitterBuffer):
         for i in range(hole + 1, span + 1):
             before, here = at(i - 1), at(i)
             if before is not None and here is not None and before.timestamp != here.timestamp:
+                damaged = self._damaged_keyframe([at(j) for j in range(i)], now)
                 self.remove(i)
                 self._hole = None
                 CURRENT.gaps += 1
-                return True, self._remove_frame(seq)
+                return True, damaged or self._remove_frame(seq)
         return pli, frame
+
+    # A keyframe that lost a few packets still shows most of the picture. Better
+    # that than nothing, when no whole one gets through.
+    @staticmethod
+    def _damaged_keyframe(packets, now):
+        first = packets[0]
+        if first is None or not (CURRENT.started or now - CURRENT.first_packet > DAMAGED_OK_AFTER):
+            return None
+        last = max(i for i, p in enumerate(packets) if p is not None and p.timestamp == first.timestamp)
+        mine = [p for p in packets[: last + 1] if p is not None]
+        starts = [p._data[4] & 31 for p in mine if len(p._data) > 4 and p._data[:4] == b"\0\0\0\1"]
+        if not starts or starts[0] not in (5, 6, 7, 9) or 5 not in starts or len(mine) < 0.6 * (last + 1):
+            return None
+        CURRENT.damaged += 1
+        return aiortc_jitterbuffer.JitterFrame(data=b"".join(p._data for p in mine), timestamp=first.timestamp)
 
 
 aiortc_rtcrtpreceiver.JitterBuffer = BigVideoJitterBuffer
 # Ask for re-sends across a whole 4 MP keyframe, not just the last 128 packets.
-aiortc_rtcrtpreceiver.RTP_HISTORY_SIZE = 512
+aiortc_rtcrtpreceiver.RTP_HISTORY_SIZE = 1024
+adc_net.install()
+
+# Every keyframe request makes the camera send another large burst. aiortc asks
+# after each lost packet, so a burst that didn't fit caused the next one, every
+# second, for as long as the session lasted. Space the requests out.
+_send_pli = aiortc_rtcrtpreceiver.RTCRtpReceiver._send_rtcp_pli
+
+
+async def _spaced_pli(self, media_ssrc, wanted=False):
+    now = time.monotonic()
+    least = 0.9 if wanted else PLI_SPACING
+    if now - getattr(self, "_adc_pli_at", 0.0) < least:
+        return
+    self._adc_pli_at = now
+    await _send_pli(self, media_ssrc)
+
+
+aiortc_rtcrtpreceiver.RTCRtpReceiver._send_rtcp_pli = _spaced_pli
 
 # 3. aiortc only negotiates Baseline H.264; the camera offers Main. Rewriting the
 #    offer's profile lets negotiation succeed; we never decode, so it's harmless.
@@ -269,6 +310,9 @@ class Session:
         self.keyframes = 0
         self.broken = 0
         self.packets = 0            # video packets received
+        self.first_packet = 0.0
+        self.damaged = 0            # keyframes shown with a few packets missing
+        self.dropped0 = adc_net.dropped()
         self.gaps = 0               # lost packets we had to skip past
         self.silent = False         # connected, but not one video packet arrived
         self.bytes = 0
@@ -281,6 +325,10 @@ class Session:
         self.quick_retry = False    # failed in a way a fresh attempt usually fixes
         self.kf_requests = 0        # keyframes asked for because a viewer joined mid-stream
         self.kf_waits = []          # how long each of those took to arrive
+
+    def drops(self):
+        n = adc_net.dropped() - self.dropped0
+        return f", {n} packets dropped by this computer" if n > 0 else ""
 
 
 def _sps_pps_in(data):
@@ -683,14 +731,37 @@ async def run_session(http, ha, entity, number):
             if t.kind == "video":
                 for src in t.receiver.getSynchronizationSources():
                     try:
-                        await t.receiver._send_rtcp_pli(src.source)
+                        await t.receiver._send_rtcp_pli(src.source, wanted=True)
                     except Exception:
                         pass
 
     async def pli_until_keyframe():
+        n = 0
         while not s.started and not ended.is_set():
-            await asyncio.sleep(1.0)
-            await send_pli()
+            await asyncio.sleep(PLI_STEPS[min(n, len(PLI_STEPS) - 1)])
+            n += 1
+            if not s.started:
+                await send_pli()
+
+    async def ask_again_for_missing():
+        """aiortc asks once for a lost packet. The answer can get lost too, so repeat it a few times."""
+        asked = {}
+        while not ended.is_set():
+            await asyncio.sleep(0.08)
+            for t in pc.getTransceivers():
+                nack = getattr(t.receiver, "_RTCRtpReceiver__nack_generator", None)
+                if t.kind != "video" or nack is None or not nack.missing:
+                    continue
+                again = [q for q in sorted(nack.missing) if asked.get(q, 0) < 5][:300]
+                for q in again:
+                    asked[q] = asked.get(q, 0) + 1
+                if len(asked) > 5000:
+                    asked = {q: asked[q] for q in nack.missing if q in asked}
+                for src in t.receiver.getSynchronizationSources() if again else ():
+                    try:
+                        await t.receiver._send_rtcp_nack(src.source, again)
+                    except Exception:
+                        pass
 
     async def keyframe_for_new_viewers():
         """A viewer joined go2rtc mid-stream. go2rtc starts each viewer at the next
@@ -763,8 +834,8 @@ async def run_session(http, ha, entity, number):
                     and now - connected_at > JANUS_SILENT_TIMEOUT):
                 s.silent = True
                 end(f"connected, but Alarm.com's relay sent no video for {JANUS_SILENT_TIMEOUT}s")
-            elif not s.started and now - t0 > connect_timeout:
-                end(f"no keyframe within {connect_timeout}s (connection: {pc.connectionState}; "
+            elif not s.started and now - t0 > (KEYFRAME_WAIT if s.packets else connect_timeout):
+                end(f"no keyframe within {now - t0:.0f}s (connection: {pc.connectionState}; "
                     f"{s.packets} video packets, {s.gaps} gaps, {s.frames} whole frames)")
             elif s.started and now - (s.last_frame or now) > STALL_TIMEOUT:
                 end(f"video stalled for {STALL_TIMEOUT}s")
@@ -776,7 +847,7 @@ async def run_session(http, ha, entity, number):
                 tasks = [
                     asyncio.create_task(_guard(c, end))
                     for c in (janus_signalling(ws, cfg, pc, s, number, end), pli_until_keyframe(), watchdog(),
-                              keyframe_for_new_viewers())
+                              keyframe_for_new_viewers(), ask_again_for_missing())
                 ]
                 await ended.wait()
         finally:
@@ -948,6 +1019,7 @@ async def main(entity):
                     number, lasted, s.end_reason,
                     f"First picture after {startup:.1f}s; sent {s.frames} frames, {s.bytes // 1024} KB"
                     + (f", {s.broken} broken" if s.broken else "") + (f", {s.gaps} gaps" if s.gaps else "")
+                    + (f", {s.damaged} damaged keyframes" if s.damaged else "") + s.drops()
                     if s.started else "No video was received.",
                 )
                 if s.started:
@@ -1015,6 +1087,9 @@ if __name__ == "__main__":
             detail += f"; streaming {s.resolution[0]}x{s.resolution[1]}"
         if s.gaps:
             detail += f"; {s.gaps} gaps"
+        if s.damaged:
+            detail += f"; {s.damaged} damaged keyframes"
+        detail += s.drops()
         if not s.started:
             detail += f"; no picture yet, {s.packets} video packets, {s.gaps} gaps"
         if s.kf_requests:

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.6.2 (unofficial V730 fix)
+
+- A separate thread now collects video packets as they arrive. Large daytime
+  pictures came in faster than the app read them, and parts were lost.
+- The app no longer asks for a new full picture after every lost packet, which
+  caused the next burst and kept cameras failing for hours.
+- Lost packets are asked for again up to five times.
+- If no whole picture gets through, one with a few packets missing is shown.
+- While video is arriving, the app waits longer before it reconnects.
+- The log says when packets were dropped by this computer.
+
 ## 0.4.6.1 (unofficial V730 fix, based on 0.4.6)
 
 - Relay sessions that connect but send no video are replaced after 12 seconds
