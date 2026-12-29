@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.6.3 (unofficial V730 fix)
+
+- Video packets are now collected by a separate small process, up to 128 at a
+  time, so fewer are lost when a large picture arrives.
+
 ## 0.4.6.2 (unofficial V730 fix)
 
 - A separate thread now collects video packets as they arrive. Large daytime
