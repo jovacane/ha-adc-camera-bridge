@@ -1,5 +1,5 @@
 name: Alarm.com Camera Bridge (V730 fix)
-version: "0.4.6.4"
+version: "0.4.6.5"
 slug: adc_camera_bridge_v730
 url: https://github.com/hamchapman-ha/ha-adc-camera-bridge
 description: >-
@@ -11,6 +11,8 @@ arch:
 startup: application
 boot: auto
 host_network: true
+privileged:
+  - NET_ADMIN
 homeassistant_api: true
 options:
   rtsp_port: 8554

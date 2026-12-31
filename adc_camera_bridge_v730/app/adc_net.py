@@ -138,11 +138,17 @@ def _take_over(protocol, transport):
         _read_in_thread(protocol, transport)
 
 
+SO_RCVBUFFORCE = 33  # like SO_RCVBUF, but may pass Linux's own limit (needs NET_ADMIN)
+
+
 def _grow(sock):
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)  # Linux caps this at its own limit
-    except OSError:
-        pass
+    for option in (SO_RCVBUFFORCE, socket.SO_RCVBUF):  # the second is capped at Linux's limit
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, 8 << 20)
+            break
+        except OSError:
+            pass
+    log.debug("packet buffer: %d KB", sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) // 1024)
 
 
 def _read_in_thread(protocol, transport):

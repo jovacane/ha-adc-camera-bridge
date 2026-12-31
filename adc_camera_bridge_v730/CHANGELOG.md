@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6.5 (unofficial V730 fix)
+
+- Room for a whole 4 MP picture while packets wait to be read. Linux's normal
+  limit is far smaller, so part of each picture was thrown away. This needs the
+  NET_ADMIN permission.
+- If the first picture still arrives with a few packets missing, it is shown
+  after 2.5 seconds instead of 6, before players give up.
+
 ## 0.4.6.4 (unofficial V730 fix)
 
 - Live view no longer fails when the first packets of a session are lost. The
